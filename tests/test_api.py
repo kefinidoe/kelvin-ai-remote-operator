@@ -341,3 +341,163 @@ def test_get_approval_details_with_no_events(monkeypatch):
     assert response.status_code == 200
     assert response.json()["event_count"] == 0
     assert response.json()["events"] == []
+
+
+# Approval decision API tests
+
+import json
+from datetime import datetime, timezone, timedelta
+from uuid import uuid4
+
+import database.database as db
+
+
+def create_api_test_approval():
+    now = datetime.now(timezone.utc)
+    approval_id = f"approval-{uuid4()}"
+
+    arguments_json = json.dumps({"message": "safe test"})
+
+    approval = {
+        "approval_id": approval_id,
+        "tool_name": "protected_test_tool",
+        "arguments_json": arguments_json,
+        "arguments_hash": db.calculate_arguments_hash(arguments_json),
+        "status": "pending",
+        "created_at": now.isoformat(),
+        "expires_at": (now + timedelta(minutes=15)).isoformat(),
+        "requested_by": "kelvin",
+    }
+
+    event = {
+        "event_id": f"event-{uuid4()}",
+        "approval_id": approval_id,
+        "event_type": "created",
+        "event_details": "Approval request created.",
+        "created_at": now.isoformat(),
+        "actor": "kelvin",
+    }
+
+    db.create_approval_request(approval, event)
+    return approval_id
+
+
+def test_approval_decision_endpoint_approves_request():
+    approval_id = create_api_test_approval()
+
+    response = client.post(
+        f"/approvals/{approval_id}/decision",
+        json={"decision": "approved"},
+        headers=AUTH_HEADERS,
+    )
+
+    assert response.status_code == 200
+    assert response.json()["approval"]["status"] == "approved"
+    assert response.json()["approval"]["decided_by"] == "kelvin"
+
+    events = db.get_approval_events(approval_id)
+    assert events[-1]["event_type"] == "approved"
+
+
+def test_approval_decision_endpoint_rejects_request():
+    approval_id = create_api_test_approval()
+
+    response = client.post(
+        f"/approvals/{approval_id}/decision",
+        json={"decision": "rejected"},
+        headers=AUTH_HEADERS,
+    )
+
+    assert response.status_code == 200
+    assert response.json()["approval"]["status"] == "rejected"
+
+
+def test_approval_decision_rejects_missing_token():
+    approval_id = create_api_test_approval()
+
+    response = client.post(
+        f"/approvals/{approval_id}/decision",
+        json={"decision": "approved"},
+    )
+
+    assert response.status_code == 401
+
+
+def test_approval_decision_rejects_unknown_request():
+    response = client.post(
+        "/approvals/unknown-approval/decision",
+        json={"decision": "approved"},
+        headers=AUTH_HEADERS,
+    )
+
+    assert response.status_code == 404
+
+
+def test_approval_decision_rejects_duplicate_decision():
+    approval_id = create_api_test_approval()
+
+    first = client.post(
+        f"/approvals/{approval_id}/decision",
+        json={"decision": "approved"},
+        headers=AUTH_HEADERS,
+    )
+
+    second = client.post(
+        f"/approvals/{approval_id}/decision",
+        json={"decision": "rejected"},
+        headers=AUTH_HEADERS,
+    )
+
+    assert first.status_code == 200
+    assert second.status_code == 409
+
+
+def test_approval_decision_rejects_invalid_body():
+    approval_id = create_api_test_approval()
+
+    response = client.post(
+        f"/approvals/{approval_id}/decision",
+        json={"decision": "execute"},
+        headers=AUTH_HEADERS,
+    )
+
+    assert response.status_code == 422
+
+
+def test_approval_decision_does_not_accept_caller_identity():
+    approval_id = create_api_test_approval()
+
+    response = client.post(
+        f"/approvals/{approval_id}/decision",
+        json={"decision": "approved", "actor": "attacker"},
+        headers=AUTH_HEADERS,
+    )
+
+    assert response.status_code == 422
+
+
+def test_approval_decision_marks_expired_request():
+    approval_id = create_api_test_approval()
+
+    expired_at = (
+        datetime.now(timezone.utc) - timedelta(minutes=1)
+    ).isoformat()
+
+    with db.get_connection() as connection:
+        connection.execute(
+            """
+            UPDATE approval_requests
+            SET expires_at = ?
+            WHERE approval_id = ?
+            """,
+            (expired_at, approval_id),
+        )
+
+    response = client.post(
+        f"/approvals/{approval_id}/decision",
+        json={"decision": "approved"},
+        headers=AUTH_HEADERS,
+    )
+
+    assert response.status_code == 409
+    assert db.get_approval_request(approval_id)["status"] == "expired"

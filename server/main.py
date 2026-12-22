@@ -17,6 +17,7 @@ from agent.tools.registry import (
     get_tool_catalog,
 )
 from database.database import (
+    decide_approval_request,
     get_approval_events,
     get_approval_request,
     get_approval_requests,
@@ -86,6 +87,10 @@ class TaskRequest(BaseModel):
     tool_name: str
     arguments: dict[str, object] = Field(default_factory=dict)
 
+class ApprovalDecisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    decision: Literal["approved", "rejected"]
 
 @app.get("/")
 def root(authenticated: bool = Depends(require_api_token)):
@@ -253,4 +258,51 @@ def get_approval_details(
         "approval": public_approval,
         "events": public_events,
         "event_count": len(public_events),
+    }
+
+@app.post("/approvals/{approval_id}/decision")
+def decide_approval(
+    approval_id: str,
+    request: ApprovalDecisionRequest,
+    authenticated: bool = Depends(require_api_token),
+):
+    """Approve or reject a pending request."""
+
+    approval = get_approval_request(approval_id)
+
+    if approval is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Approval request not found.",
+        )
+
+    try:
+        updated_approval = decide_approval_request(
+            approval_id=approval_id,
+            decision=request.decision,
+            actor="kelvin",
+        )
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+    if updated_approval["status"] == "expired":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Approval request has expired.",
+        )
+
+    return {
+        "message": "Approval decision recorded successfully.",
+        "approval": {
+            "approval_id": updated_approval["approval_id"],
+            "tool_name": updated_approval["tool_name"],
+            "status": updated_approval["status"],
+            "requested_by": updated_approval["requested_by"],
+            "decided_by": updated_approval["decided_by"],
+            "decided_at": updated_approval["decided_at"],
+        },
     }
